@@ -32,6 +32,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/iam/iamiface"
+	"github.com/ceph/cosi-driver-ceph/pkg/util/s3client"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -39,7 +40,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+	cosiapi "sigs.k8s.io/container-object-storage-interface/client/apis/objectstorage/v1alpha2"
 	cosispec "sigs.k8s.io/container-object-storage-interface/proto"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -114,7 +117,7 @@ type iamPolicyStatement struct {
 	Resource string   `json:"Resource"`
 }
 
-func iamBucketPolicy(bucketName, tenant string) (string, error) {
+func iamBucketPolicy(bucketName, tenant string, access *cosispec.DriverGrantBucketAccessRequest_AccessRequestedBucket) (string, error) {
 	bucket := "arn:aws:s3::" + tenant + ":" + bucketName
 	policy := struct {
 		Version   string               `json:"Version"`
@@ -126,12 +129,37 @@ func iamBucketPolicy(bucketName, tenant string) (string, error) {
 			{Effect: "Allow", Action: []string{"s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"}, Resource: bucket + "/*"},
 		},
 	}
+	actions, err := s3client.AccessActions(access)
+	if err != nil {
+		return "", err
+	}
+	policy.Statement[0].Action = nil
+	policy.Statement[1].Action = nil
+	for _, a := range actions {
+		action := string(a)
+		idx := 0
+		if strings.Contains(action, "Object") || action == "s3:AbortMultipartUpload" || action == "s3:ListMultipartUploadParts" {
+			idx = 1
+		}
+		policy.Statement[idx].Action = append(policy.Statement[idx].Action, action)
+	}
+	filtered := policy.Statement[:0]
+	for _, stmt := range policy.Statement {
+		if len(stmt.Action) > 0 {
+			filtered = append(filtered, stmt)
+		}
+	}
+	policy.Statement = filtered
+	if len(filtered) == 0 {
+		policy.Statement = []iamPolicyStatement{{Effect: "Deny", Action: []string{"s3:*"}, Resource: "*"}}
+	}
 	data, err := json.Marshal(policy)
 	return string(data), err
 }
 
 func (s *provisionerServer) getIAMBucket(ctx context.Context, bucketName string) (map[string]string, error) {
-	bucket, err := s.BucketClientset.ObjectstorageV1alpha1().Buckets().Get(ctx, bucketName, metav1.GetOptions{})
+	bucket := &cosiapi.Bucket{}
+	err := s.BucketClientset.Get(ctx, client.ObjectKey{Name: bucketName}, bucket)
 	if err != nil {
 		klog.ErrorS(err, "failed to get bucket for IAM access", "bucketName", bucketName)
 		return nil, status.Error(codes.Internal, "failed to get bucket")
@@ -140,14 +168,18 @@ func (s *provisionerServer) getIAMBucket(ctx context.Context, bucketName string)
 }
 
 func (s *provisionerServer) grantIAMBucketAccess(ctx context.Context, req *cosispec.DriverGrantBucketAccessRequest) (*cosispec.DriverGrantBucketAccessResponse, error) {
-	if req.GetName() == "" || req.GetBucketId() == "" {
+	if len(req.GetBuckets()) != 1 || req.GetBuckets()[0].GetBucketId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "IAM mode currently requires exactly one bucket")
+	}
+	bucketID := req.GetBuckets()[0].GetBucketId()
+	if req.GetAccountId() == "" || bucketID == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket ID and access name are required")
 	}
-	if req.GetAuthenticationType() != cosispec.AuthenticationType_Key {
+	if req.GetAuthenticationType().GetType() != cosispec.AuthenticationType_KEY {
 		return nil, status.Error(codes.InvalidArgument, "IAM user provisioning requires COSI Key authentication")
 	}
 	parameters := req.GetParameters()
-	bucketParameters, err := s.getIAMBucket(ctx, req.GetBucketId())
+	bucketParameters, err := s.getIAMBucket(ctx, bucketID)
 	if err != nil {
 		return nil, err
 	}
@@ -160,35 +192,39 @@ func (s *provisionerServer) grantIAMBucketAccess(ctx context.Context, req *cosis
 	}
 	client, endpoint, namespace, err := initializeIAMClient(ctx, s.Clientset, parameters)
 	if err != nil {
-		klog.ErrorS(err, "failed to initialize IAM client", "bucketName", req.GetBucketId(), "accessName", req.GetName(), "secretName", parameters["objectStoreUserSecretName"], "secretNamespace", parameters["objectStoreUserSecretNamespace"])
+		klog.ErrorS(err, "failed to initialize IAM client", "bucketName", bucketID, "accessName", req.GetAccountId(), "secretName", parameters["objectStoreUserSecretName"], "secretNamespace", parameters["objectStoreUserSecretNamespace"])
 		return nil, status.Error(codes.Internal, "failed to initialize IAM client")
 	}
-	userName, cacheName := iamIdentity(parameters[iamAccountParameter], req.GetName())
-	if err := ensureIAMUser(ctx, client, userName, iamUserPath(req.GetBucketId())); err != nil {
-		klog.ErrorS(err, "failed to ensure IAM user", "userName", userName, "bucketName", req.GetBucketId())
+	userName := req.GetAccountId()
+	if !strings.HasPrefix(userName, "cosi-") {
+		return nil, status.Error(codes.InvalidArgument, "IAM access ID must be generated before grant")
+	}
+	cacheName := "ceph-cosi-iam-" + strings.TrimPrefix(userName, "cosi-")
+	if err := ensureIAMUser(ctx, client, userName, iamUserPath(bucketID)); err != nil {
+		klog.ErrorS(err, "failed to ensure IAM user", "userName", userName, "bucketName", bucketID)
 		return nil, status.Error(codes.Internal, "failed to ensure IAM user")
 	}
-	policy, err := iamBucketPolicy(req.GetBucketId(), parameters[iamTenantParameter])
+	policy, err := iamBucketPolicy(bucketID, parameters[iamTenantParameter], req.GetBuckets()[0])
 	if err != nil {
-		klog.ErrorS(err, "failed to create IAM policy", "userName", userName, "bucketName", req.GetBucketId())
+		klog.ErrorS(err, "failed to create IAM policy", "userName", userName, "bucketName", bucketID)
 		return nil, status.Error(codes.Internal, "failed to create IAM policy")
 	}
 	_, err = client.PutUserPolicyWithContext(ctx, &iam.PutUserPolicyInput{UserName: aws.String(userName), PolicyName: aws.String(iamPolicyName), PolicyDocument: aws.String(policy)})
 	if err != nil {
-		klog.ErrorS(err, "failed to set IAM user policy", "userName", userName, "bucketName", req.GetBucketId())
+		klog.ErrorS(err, "failed to set IAM user policy", "userName", userName, "bucketName", bucketID)
 		return nil, status.Error(codes.Internal, "failed to set IAM user policy")
 	}
 	stored, err := s.loadIAMCredential(ctx, namespace, cacheName)
 	if err != nil {
-		klog.ErrorS(err, "failed to read stored IAM credentials", "userName", userName, "bucketName", req.GetBucketId(), "secret", klog.KRef(namespace, cacheName))
+		klog.ErrorS(err, "failed to read stored IAM credentials", "userName", userName, "bucketName", bucketID, "secret", klog.KRef(namespace, cacheName))
 		return nil, status.Error(codes.Internal, "failed to read stored IAM credentials")
 	}
-	if stored != nil && !matchingIAMCredential(stored, req.GetBucketId(), userName, parameters) {
+	if stored != nil && !matchingIAMCredential(stored, bucketID, userName, parameters) {
 		return nil, status.Error(codes.AlreadyExists, "stored IAM credentials belong to a different access")
 	}
 	keys, err := listIAMAccessKeys(ctx, client, userName)
 	if err != nil {
-		klog.ErrorS(err, "failed to list IAM access keys", "userName", userName, "bucketName", req.GetBucketId())
+		klog.ErrorS(err, "failed to list IAM access keys", "userName", userName, "bucketName", bucketID)
 		return nil, status.Error(codes.Internal, "failed to list IAM access keys")
 	}
 	if stored != nil {
@@ -200,10 +236,10 @@ func (s *provisionerServer) grantIAMBucketAccess(ctx context.Context, req *cosis
 			}
 		}
 		if found {
-			return iamGrantResponse(userName, endpoint, stored.Data), nil
+			return iamGrantResponse(bucketID, endpoint, stored.Data), nil
 		}
 		if err := s.deleteIAMCredential(ctx, namespace, cacheName); err != nil {
-			klog.ErrorS(err, "failed to remove stale IAM credentials", "userName", userName, "bucketName", req.GetBucketId(), "secret", klog.KRef(namespace, cacheName))
+			klog.ErrorS(err, "failed to remove stale IAM credentials", "userName", userName, "bucketName", bucketID, "secret", klog.KRef(namespace, cacheName))
 			return nil, status.Error(codes.Internal, "failed to remove stale IAM credentials")
 		}
 	}
@@ -211,13 +247,13 @@ func (s *provisionerServer) grantIAMBucketAccess(ctx context.Context, req *cosis
 	// This user is exclusively owned by the driver, so replace any such keys.
 	for _, key := range keys {
 		if _, err := client.DeleteAccessKeyWithContext(ctx, &iam.DeleteAccessKeyInput{UserName: aws.String(userName), AccessKeyId: aws.String(key)}); err != nil && !isIAMNotFound(err) {
-			klog.ErrorS(err, "failed to remove orphan IAM access key", "userName", userName, "bucketName", req.GetBucketId())
+			klog.ErrorS(err, "failed to remove orphan IAM access key", "userName", userName, "bucketName", bucketID)
 			return nil, status.Error(codes.Internal, "failed to remove orphan IAM access key")
 		}
 	}
 	created, err := client.CreateAccessKeyWithContext(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(userName)})
 	if err != nil || created == nil || created.AccessKey == nil || aws.StringValue(created.AccessKey.AccessKeyId) == "" || aws.StringValue(created.AccessKey.SecretAccessKey) == "" {
-		klog.ErrorS(err, "failed to create IAM access key", "userName", userName, "bucketName", req.GetBucketId())
+		klog.ErrorS(err, "failed to create IAM access key", "userName", userName, "bucketName", bucketID)
 		return nil, status.Error(codes.Internal, "failed to create IAM access key")
 	}
 	data := map[string][]byte{
@@ -225,27 +261,31 @@ func (s *provisionerServer) grantIAMBucketAccess(ctx context.Context, req *cosis
 		"accessSecretKey": []byte(aws.StringValue(created.AccessKey.SecretAccessKey)),
 		"accountID":       []byte(parameters[iamAccountParameter]),
 		"tenant":          []byte(parameters[iamTenantParameter]),
-		"bucket":          []byte(req.GetBucketId()),
+		"bucket":          []byte(bucketID),
 		"user":            []byte(userName),
 	}
 	if err := s.saveIAMCredential(ctx, namespace, cacheName, data); err != nil {
-		klog.ErrorS(err, "failed to store IAM credentials", "userName", userName, "bucketName", req.GetBucketId(), "secret", klog.KRef(namespace, cacheName))
+		klog.ErrorS(err, "failed to store IAM credentials", "userName", userName, "bucketName", bucketID, "secret", klog.KRef(namespace, cacheName))
 		_, cleanupErr := client.DeleteAccessKeyWithContext(ctx, &iam.DeleteAccessKeyInput{UserName: aws.String(userName), AccessKeyId: created.AccessKey.AccessKeyId})
 		if cleanupErr != nil {
-			klog.ErrorS(cleanupErr, "failed to clean up IAM key after credential storage error", "userName", userName, "bucketName", req.GetBucketId())
+			klog.ErrorS(cleanupErr, "failed to clean up IAM key after credential storage error", "userName", userName, "bucketName", bucketID)
 		}
 		return nil, status.Error(codes.Internal, "failed to store IAM credentials")
 	}
-	return iamGrantResponse(userName, endpoint, data), nil
+	return iamGrantResponse(bucketID, endpoint, data), nil
 }
 
 func (s *provisionerServer) revokeIAMBucketAccess(ctx context.Context, req *cosispec.DriverRevokeBucketAccessRequest, parameters map[string]string) (*cosispec.DriverRevokeBucketAccessResponse, error) {
-	if req.GetAccountId() == "" || req.GetBucketId() == "" {
+	if len(req.GetBuckets()) != 1 || req.GetBuckets()[0].GetBucketId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "IAM mode currently requires exactly one bucket")
+	}
+	bucketID := req.GetBuckets()[0].GetBucketId()
+	if req.GetAccountId() == "" || bucketID == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket ID and IAM user are required")
 	}
 	client, _, namespace, err := initializeIAMClient(ctx, s.Clientset, parameters)
 	if err != nil {
-		klog.ErrorS(err, "failed to initialize IAM client", "userName", req.GetAccountId(), "bucketName", req.GetBucketId(), "secretName", parameters["objectStoreUserSecretName"], "secretNamespace", parameters["objectStoreUserSecretNamespace"])
+		klog.ErrorS(err, "failed to initialize IAM client", "userName", req.GetAccountId(), "bucketName", bucketID, "secretName", parameters["objectStoreUserSecretName"], "secretNamespace", parameters["objectStoreUserSecretNamespace"])
 		return nil, status.Error(codes.Internal, "failed to initialize IAM client")
 	}
 	userName := req.GetAccountId()
@@ -255,43 +295,43 @@ func (s *provisionerServer) revokeIAMBucketAccess(ctx context.Context, req *cosi
 	cacheName := "ceph-cosi-iam-" + strings.TrimPrefix(userName, "cosi-")
 	stored, err := s.loadIAMCredential(ctx, namespace, cacheName)
 	if err != nil {
-		klog.ErrorS(err, "failed to read stored IAM credentials", "userName", userName, "bucketName", req.GetBucketId(), "secret", klog.KRef(namespace, cacheName))
+		klog.ErrorS(err, "failed to read stored IAM credentials", "userName", userName, "bucketName", bucketID, "secret", klog.KRef(namespace, cacheName))
 		return nil, status.Error(codes.Internal, "failed to read stored IAM credentials")
 	}
-	if stored != nil && !matchingIAMCredential(stored, req.GetBucketId(), userName, parameters) {
+	if stored != nil && !matchingIAMCredential(stored, bucketID, userName, parameters) {
 		return nil, status.Error(codes.AlreadyExists, "stored IAM credentials belong to a different access")
 	}
 	user, err := client.GetUserWithContext(ctx, &iam.GetUserInput{UserName: aws.String(userName)})
 	if err != nil && !isIAMNotFound(err) {
-		klog.ErrorS(err, "failed to get IAM user", "userName", userName, "bucketName", req.GetBucketId())
+		klog.ErrorS(err, "failed to get IAM user", "userName", userName, "bucketName", bucketID)
 		return nil, status.Error(codes.Internal, "failed to get IAM user")
 	}
 	if err == nil {
-		if user == nil || user.User == nil || aws.StringValue(user.User.Path) != iamUserPath(req.GetBucketId()) {
+		if user == nil || user.User == nil || aws.StringValue(user.User.Path) != iamUserPath(bucketID) {
 			return nil, status.Error(codes.FailedPrecondition, "IAM user is not managed by this driver")
 		}
 		keys, err := listIAMAccessKeys(ctx, client, userName)
 		if err != nil {
-			klog.ErrorS(err, "failed to list IAM access keys", "userName", userName, "bucketName", req.GetBucketId())
+			klog.ErrorS(err, "failed to list IAM access keys", "userName", userName, "bucketName", bucketID)
 			return nil, status.Error(codes.Internal, "failed to list IAM access keys")
 		}
 		for _, key := range keys {
 			if _, err := client.DeleteAccessKeyWithContext(ctx, &iam.DeleteAccessKeyInput{UserName: aws.String(userName), AccessKeyId: aws.String(key)}); err != nil && !isIAMNotFound(err) {
-				klog.ErrorS(err, "failed to delete IAM access key", "userName", userName, "bucketName", req.GetBucketId())
+				klog.ErrorS(err, "failed to delete IAM access key", "userName", userName, "bucketName", bucketID)
 				return nil, status.Error(codes.Internal, "failed to delete IAM access key")
 			}
 		}
 		if _, err := client.DeleteUserPolicyWithContext(ctx, &iam.DeleteUserPolicyInput{UserName: aws.String(userName), PolicyName: aws.String(iamPolicyName)}); err != nil && !isIAMNotFound(err) {
-			klog.ErrorS(err, "failed to delete IAM user policy", "userName", userName, "bucketName", req.GetBucketId())
+			klog.ErrorS(err, "failed to delete IAM user policy", "userName", userName, "bucketName", bucketID)
 			return nil, status.Error(codes.Internal, "failed to delete IAM user policy")
 		}
 		if _, err := client.DeleteUserWithContext(ctx, &iam.DeleteUserInput{UserName: aws.String(userName)}); err != nil && !isIAMNotFound(err) {
-			klog.ErrorS(err, "failed to delete IAM user", "userName", userName, "bucketName", req.GetBucketId())
+			klog.ErrorS(err, "failed to delete IAM user", "userName", userName, "bucketName", bucketID)
 			return nil, status.Error(codes.Internal, "failed to delete IAM user")
 		}
 	}
 	if err := s.deleteIAMCredential(ctx, namespace, cacheName); err != nil {
-		klog.ErrorS(err, "failed to delete stored IAM credentials", "userName", userName, "bucketName", req.GetBucketId(), "secret", klog.KRef(namespace, cacheName))
+		klog.ErrorS(err, "failed to delete stored IAM credentials", "userName", userName, "bucketName", bucketID, "secret", klog.KRef(namespace, cacheName))
 		return nil, status.Error(codes.Internal, "failed to delete stored IAM credentials")
 	}
 	return &cosispec.DriverRevokeBucketAccessResponse{}, nil
@@ -335,17 +375,10 @@ func listIAMAccessKeys(ctx context.Context, client iamiface.IAMAPI, userName str
 	return keys, nil
 }
 
-func iamGrantResponse(userName, endpoint string, data map[string][]byte) *cosispec.DriverGrantBucketAccessResponse {
+func iamGrantResponse(bucketID, endpoint string, data map[string][]byte) *cosispec.DriverGrantBucketAccessResponse {
 	return &cosispec.DriverGrantBucketAccessResponse{
-		AccountId: userName,
-		Credentials: map[string]*cosispec.CredentialDetails{
-			"s3": {Secrets: map[string]string{
-				"accessKeyID":     string(data["accessKeyID"]),
-				"accessSecretKey": string(data["accessSecretKey"]),
-				"endpoint":        endpoint,
-				"region":          "us-east-1",
-			}},
-		},
+		Buckets:     []*cosispec.DriverGrantBucketAccessResponse_AccessGrantedBucket{{BucketId: bucketID, BucketInfo: &cosispec.BucketInfo{S3: &cosispec.S3BucketInfo{BucketName: bucketID, Endpoint: endpoint, Region: "us-east-1", AddressingStyle: &cosispec.S3AddressingStyle{Style: cosispec.S3AddressingStyle_PATH}}}}},
+		Credentials: &cosispec.CredentialInfo{S3: &cosispec.S3CredentialInfo{AccessKeyId: string(data["accessKeyID"]), AccessSecretKey: string(data["accessSecretKey"])}},
 	}
 }
 

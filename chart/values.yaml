@@ -1,0 +1,20 @@
+image: ceph-cosi
+imagePullPolicy: IfNotPresent
+imagePullSecrets: []
+# driver requires an external COSI controller. bundled embeds it in this process.
+mode: driver
+crds:
+  install: false
+replicaCount: 1
+driverPrefix: cosi
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+nodeSelector: {}
+tolerations: []
+networkPolicy:
+  enabled: false
+  egress: []

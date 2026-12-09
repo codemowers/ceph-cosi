@@ -1,0 +1,10 @@
+apiVersion: v2
+name: ceph-cosi
+description: COSI v1alpha2 provisioning for Ceph RGW
+type: application
+version: 0.1.0
+kubeVersion: ">=1.35.0-0"
+dependencies:
+  - name: cosi-crds
+    version: 0.1.0
+    condition: crds.install

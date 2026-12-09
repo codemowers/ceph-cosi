@@ -28,13 +28,18 @@ import (
 
 	"github.com/ceph/cosi-driver-ceph/pkg/driver"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
 	cosispec "sigs.k8s.io/container-object-storage-interface/proto"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 const provisionerName = "ceph.objectstorage.k8s.io"
 
 var (
+	probeAddress  = flag.String("health-probe-bind-address", ":8081", "health probe address; 0 disables")
+	mode          = flag.String("mode", "driver", "driver or bundled (includes cluster-wide COSI controller)")
 	driverAddress = flag.String("driver-address", "unix:///var/lib/cosi/cosi.sock", "driver address for socket")
 	driverPrefix  = flag.String("driver-prefix", "", "prefix for cosi driver, e.g. <prefix>.ceph.objectstorage.k8s.io")
 )
@@ -44,10 +49,15 @@ func init() {
 	if err := flag.Set("logtostderr", "true"); err != nil {
 		klog.Exitf("failed to set logtostderr flag: %v", err)
 	}
-	flag.Parse()
 }
 
 func run(ctx context.Context) error {
+	if *mode != "driver" && *mode != "bundled" {
+		return fmt.Errorf("invalid mode %q", *mode)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ctrl.SetLogger(zap.New())
 	if *driverPrefix == "" {
 		return errors.New("driver prefix is missing for ceph cosi driver deployment")
 	}
@@ -67,7 +77,22 @@ func run(ctx context.Context) error {
 	cosispec.RegisterIdentityServer(grpcServer, identityServer)
 	cosispec.RegisterProvisionerServer(grpcServer, bucketProvisioner)
 
-	errCh := make(chan error, 1)
+	info, err := identityServer.DriverGetInfo(ctx, &cosispec.DriverGetInfoRequest{})
+	if err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient(*driverAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	mgr, err := newManager(ctrl.GetConfigOrDie(), info, conn)
+	if err != nil {
+		return err
+	}
+	defer grpcServer.Stop()
+	errCh := make(chan error, 2)
+	go func() { errCh <- mgr.Start(ctx) }()
 	go func() {
 		klog.InfoS("Starting gRPC server", "address", *driverAddress)
 		if err := grpcServer.Serve(listener); err != nil {
@@ -101,6 +126,9 @@ func listen(endpoint string) (net.Listener, error) {
 		}
 	}
 
+	if proto != "unix" {
+		return nil, fmt.Errorf("only unix sockets are supported")
+	}
 	if proto == "unix" {
 		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("failed to remove existing socket file %s: %w", addr, err)
