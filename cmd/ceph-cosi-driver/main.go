@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"os"
 	"os/signal"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 )
 
 func main() {
+	flag.Parse()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -44,5 +46,6 @@ func main() {
 
 	if err := run(ctx); err != nil {
 		klog.ErrorS(err, "Exiting on error")
+		os.Exit(1)
 	}
 }
