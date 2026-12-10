@@ -6,12 +6,12 @@ import (
 )
 
 // AccessActions maps v1alpha2 modes to data/tag actions, never administrative rights.
-// ANY grants nothing. Missing modes are treated as ANY for older RPC callers.
+// ANY grants nothing. All three access modes are required by the v1alpha2 RPC.
 func AccessActions(b *cosi.DriverGrantBucketAccessRequest_AccessRequestedBucket) ([]action, error) {
 	var out []action
 	add := func(mode *cosi.AccessMode, read, write []action) error {
 		if mode == nil {
-			return nil
+			return fmt.Errorf("access mode is required")
 		}
 		switch mode.Mode {
 		case cosi.AccessMode_ANY:

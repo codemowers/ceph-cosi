@@ -111,7 +111,7 @@ func TestDriverGrantBucketAccessUserCredentials(t *testing.T) {
 			request := &cosispec.DriverGrantBucketAccessRequest{
 				AccountId: "test-user",
 				Buckets: []*cosispec.DriverGrantBucketAccessRequest_AccessRequestedBucket{
-					{BucketId: "test-bucket"},
+					{BucketId: "test-bucket", ObjectDataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_READ_WRITE}, ObjectMetadataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_ANY}, BucketMetadataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_ANY}},
 				},
 			}
 			if tt.retry {

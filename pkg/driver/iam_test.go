@@ -259,7 +259,7 @@ func iamTestAccessID() string {
 	return id
 }
 func iamTestBuckets() []*cosispec.DriverGrantBucketAccessRequest_AccessRequestedBucket {
-	return []*cosispec.DriverGrantBucketAccessRequest_AccessRequestedBucket{{BucketId: "test-bucket", ObjectDataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_READ_WRITE}}}
+	return []*cosispec.DriverGrantBucketAccessRequest_AccessRequestedBucket{{BucketId: "test-bucket", ObjectDataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_READ_WRITE}, ObjectMetadataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_ANY}, BucketMetadataAccessMode: &cosispec.AccessMode{Mode: cosispec.AccessMode_ANY}}}
 }
 
 func TestIAMAlpha2AccessID(t *testing.T) {
